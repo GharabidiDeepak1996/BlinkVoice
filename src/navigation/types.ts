@@ -5,5 +5,9 @@ export type AppScreen =
   | 'SIGN_IN'
   | 'SIGN_UP'
   | 'REG_PHONE'
+  | 'OTP_VERIFY'
   | 'REG_NAME'
-  | 'HOME_MOCK';
+  | 'HOME_MOCK'
+  | 'GROCERY_LIST'
+  | 'CART'
+  | 'ORDER_SUCCESS';

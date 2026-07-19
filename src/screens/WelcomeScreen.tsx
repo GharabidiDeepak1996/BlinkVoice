@@ -5,7 +5,7 @@ function WelcomeScreen() {
   return (
     <VoiceOnlyScreen
       title="BlinkVoice"
-      message="Your smart pantry, made accessible."
+      message="Speak. Shop. Simplify—with BlinkVoice AI."
       command='Say “Sign in” or “Sign up”'
     />
   );

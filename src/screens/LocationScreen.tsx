@@ -1,4 +1,4 @@
-import React, {useCallback, useEffect, useState} from 'react';
+import React, {useCallback, useEffect, useRef, useState} from 'react';
 import Tts from 'react-native-tts';
 import {
   AccessibilityInfo,
@@ -24,21 +24,38 @@ export type SavedAddress = {
   houseNumber: string;
   building: string;
   landmark: string;
+  currentAddress: string;
   coordinates?: [number, number];
 };
 
-type Props = {onSave: (address: SavedAddress) => void};
+type LocationProps = {
+  building: string;
+  houseNumber: string;
+  landmark: string;
+  onBuildingChange: (value: string) => void;
+  onHouseNumberChange: (value: string) => void;
+  onLandmarkChange: (value: string) => void;
+  onSave: (address: SavedAddress) => Promise<void>;
+  saveRequest: number;
+};
 
-function LocationScreen({onSave}: Props) {
-  const [houseNumber, setHouseNumber] = useState('');
-  const [building, setBuilding] = useState('');
-  const [landmark, setLandmark] = useState('');
+function LocationScreen({
+  building,
+  houseNumber,
+  landmark,
+  onBuildingChange,
+  onHouseNumberChange,
+  onLandmarkChange,
+  onSave,
+  saveRequest,
+}: LocationProps) {
   const [coordinates, setCoordinates] = useState<[number, number]>();
   const [locationEnabled, setLocationEnabled] = useState(false);
   const [currentLocationText, setCurrentLocationText] = useState(
     'Finding your current address.',
   );
   const [error, setError] = useState('');
+  const handledSaveRequest = useRef(0);
 
   const pickCurrentLocation = useCallback(async (withHaptic = true) => {
     if (withHaptic) {
@@ -107,7 +124,7 @@ function LocationScreen({onSave}: Props) {
     };
   }, [coordinates]);
 
-  const save = () => {
+  const save = useCallback(async () => {
     Vibration.vibrate(80);
     if (!houseNumber.trim() || !building.trim()) {
       setError('House number and building or apartment are required.');
@@ -117,17 +134,35 @@ function LocationScreen({onSave}: Props) {
       setError('Please pick your current location before saving.');
       return;
     }
-    onSave({
-      houseNumber: houseNumber.trim(),
-      building: building.trim(),
-      landmark: landmark.trim(),
-      coordinates,
-    });
-  };
+    try {
+      setError('');
+      await onSave({
+        houseNumber: houseNumber.trim(),
+        building: building.trim(),
+        landmark: landmark.trim(),
+        currentAddress: currentLocationText,
+        coordinates,
+      });
+    } catch {
+      const message =
+        'Address could not be saved to Firebase. Check Realtime Database configuration and try again.';
+      setError(message);
+      Tts.stop().then(() => Tts.speak(message));
+      Vibration.vibrate([0, 120, 80, 120, 80, 120]);
+    }
+  }, [building, coordinates, currentLocationText, houseNumber, landmark, onSave]);
+
+  useEffect(() => {
+    if (saveRequest <= handledSaveRequest.current) {
+      return;
+    }
+    handledSaveRequest.current = saveRequest;
+    save();
+  }, [save, saveRequest]);
 
   return (
     <KeyboardAvoidingView
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       style={styles.screen}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
         <Text accessibilityRole="header" style={styles.title}>Set delivery location</Text>
@@ -182,19 +217,19 @@ function LocationScreen({onSave}: Props) {
         <AddressField
           label="House No."
           value={houseNumber}
-          onChangeText={setHouseNumber}
+          onChangeText={onHouseNumberChange}
           placeholder="e.g. 42"
         />
         <AddressField
           label="Building / Apartment"
           value={building}
-          onChangeText={setBuilding}
+          onChangeText={onBuildingChange}
           placeholder="e.g. Sunrise Apartments"
         />
         <AddressField
           label="Near landmark (optional)"
           value={landmark}
-          onChangeText={setLandmark}
+          onChangeText={onLandmarkChange}
           placeholder="e.g. Near City Hospital"
         />
 
@@ -238,17 +273,17 @@ function AddressField({label, value, placeholder, onChangeText}: AddressFieldPro
 
 const styles = StyleSheet.create({
   screen: {backgroundColor: '#000000', flex: 1},
-  content: {padding: 20, paddingBottom: 40},
-  title: {color: '#FFD700', fontSize: 38, fontWeight: '900'},
-  subtitle: {color: '#FFFFFF', fontSize: 18, lineHeight: 26, marginTop: 10},
-  mapContainer: {borderColor: '#FFD700', borderRadius: 14, borderWidth: 3, height: 230, marginTop: 22, overflow: 'hidden'},
+  content: {padding: 16, paddingBottom: 80},
+  title: {color: '#FFD700', fontSize: 31, fontWeight: '900', lineHeight: 37},
+  subtitle: {color: '#FFFFFF', fontSize: 17, lineHeight: 23, marginTop: 6},
+  mapContainer: {borderColor: '#FFD700', borderRadius: 14, borderWidth: 3, height: 145, marginTop: 14, overflow: 'hidden'},
   map: {flex: 1},
-  locationButton: {alignItems: 'center', borderColor: '#FFD700', borderRadius: 12, borderWidth: 3, marginTop: 14, minHeight: 62, justifyContent: 'center', padding: 12},
+  locationButton: {alignItems: 'center', borderColor: '#FFD700', borderRadius: 12, borderWidth: 3, marginTop: 10, minHeight: 54, justifyContent: 'center', padding: 10},
   locationButtonText: {color: '#FFD700', fontSize: 19, fontWeight: '900'},
-  fieldGroup: {marginTop: 20},
+  fieldGroup: {marginTop: 14},
   label: {color: '#FFD700', fontSize: 18, fontWeight: '800', marginBottom: 8},
-  input: {backgroundColor: '#111111', borderColor: '#FFD700', borderRadius: 10, borderWidth: 3, color: '#FFFFFF', fontSize: 20, minHeight: 64, paddingHorizontal: 16},
-  locationText: {backgroundColor: '#111111', borderColor: '#FFD700', borderRadius: 10, borderWidth: 3, color: '#FFFFFF', fontSize: 19, lineHeight: 27, minHeight: 76, padding: 16},
+  input: {backgroundColor: '#111111', borderColor: '#FFD700', borderRadius: 10, borderWidth: 3, color: '#FFFFFF', fontSize: 20, minHeight: 58, paddingHorizontal: 16},
+  locationText: {backgroundColor: '#111111', borderColor: '#FFD700', borderRadius: 10, borderWidth: 3, color: '#FFFFFF', fontSize: 17, lineHeight: 23, minHeight: 68, padding: 12},
   error: {color: '#FF767A', fontSize: 17, fontWeight: '700', lineHeight: 24, marginTop: 16},
   saveButton: {alignItems: 'center', backgroundColor: '#FFD700', borderRadius: 12, justifyContent: 'center', marginTop: 26, minHeight: 76, padding: 16},
   saveButtonText: {color: '#000000', fontSize: 23, fontWeight: '900'},

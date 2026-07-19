@@ -1,8 +1,10 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import Tts from 'react-native-tts';
+import auth, {type FirebaseAuthTypes} from '@react-native-firebase/auth';
+import database from '@react-native-firebase/database';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   ActivityIndicator,
-  AppState,
   Animated,
   KeyboardAvoidingView,
   Keyboard,
@@ -29,7 +31,108 @@ import HomeView from '../screens/HomeScreen';
 import NameRegistrationScreen from '../screens/NameRegistrationScreen';
 import PermissionView from '../screens/PermissionIntroScreen';
 import PhoneRegistrationScreen from '../screens/PhoneRegistrationScreen';
-import LocationScreen from '../screens/LocationScreen';
+import LocationScreen, {type SavedAddress} from '../screens/LocationScreen';
+import OtpVerificationScreen from '../screens/OtpVerificationScreen';
+import GroceryListScreen from '../screens/GroceryListScreen';
+import CartScreen from '../screens/CartScreen';
+import OrderSuccessScreen from '../screens/OrderSuccessScreen';
+import {
+  GROCERY_PRODUCTS,
+  findProduct,
+  type CartItem,
+} from '../data/groceryProducts';
+
+type VoiceMode =
+  | 'welcome'
+  | 'phone'
+  | 'confirm'
+  | 'otp'
+  | 'name'
+  | 'house'
+  | 'building'
+  | 'landmark'
+  | 'home'
+  | 'catalog'
+  | 'cart'
+  | 'order_confirm'
+  | 'order_success';
+
+const COMPLETED_PROFILE_KEY = 'blinkvoice.completedProfile';
+const GROCERY_LIST_SPEECH = GROCERY_PRODUCTS.map(
+  (product, index) =>
+    `${index + 1}, ${product.name}, ${product.unit}, ${product.price} rupees`,
+).join('. ');
+
+function cartSpeech(items: CartItem[]) {
+  if (items.length === 0) {
+    return 'Your cart is empty.';
+  }
+  const itemSpeech = items
+    .map(item => `${item.quantity} ${item.name}`)
+    .join(', ');
+  const total = items.reduce(
+    (sum, item) => sum + item.price * item.quantity,
+    0,
+  );
+  return `Your cart contains ${itemSpeech}. Cash on Delivery total is ${total} rupees.`;
+}
+
+function quantityFromSpeech(spoken: string) {
+  const match = spoken.match(/\b(10|[1-9])\b/);
+  if (match) {
+    return Number(match[1]);
+  }
+  const words: Record<string, number> = {
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    six: 6,
+    seven: 7,
+    eight: 8,
+    nine: 9,
+    ten: 10,
+  };
+  const quantityWord = Object.keys(words).find(word =>
+    new RegExp(`\\b${word}\\b`, 'i').test(spoken),
+  );
+  return quantityWord ? words[quantityWord] : 1;
+}
+
+function digitsFromSpeech(spoken: string) {
+  return spoken
+    .toLowerCase()
+    .replace(
+      /\btriple\s+(zero|oh|one|two|three|four|five|six|seven|eight|nine|\d)\b/g,
+      '$1 $1 $1',
+    )
+    .replace(
+      /\bdouble\s+(zero|oh|one|two|three|four|five|six|seven|eight|nine|\d)\b/g,
+      '$1 $1',
+    )
+    .replace(/zero|oh/g, '0')
+    .replace(/one/g, '1')
+    .replace(/two|to|too/g, '2')
+    .replace(/three/g, '3')
+    .replace(/four|for/g, '4')
+    .replace(/five/g, '5')
+    .replace(/six/g, '6')
+    .replace(/seven/g, '7')
+    .replace(/eight|ate/g, '8')
+    .replace(/nine/g, '9')
+    .replace(/\D/g, '');
+}
+
+function normalizeIndianMobileNumber(digits: string) {
+  if (digits.length === 12 && digits.startsWith('91')) {
+    return digits.slice(2);
+  }
+  if (digits.length === 11 && digits.startsWith('0')) {
+    return digits.slice(1);
+  }
+  return digits;
+}
 
 function VoiceFlowController() {
   const [screen, setScreen] = useState<AppScreen>('PERMISSION_INTRO');
@@ -37,32 +140,46 @@ function VoiceFlowController() {
   const [name, setName] = useState('');
   const [phoneError, setPhoneError] = useState('');
   const [nameError, setNameError] = useState('');
+  const [otpError, setOtpError] = useState('');
   const [_submitting, setSubmitting] = useState(false);
   const [isListening, setIsListening] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [permissionError, setPermissionError] = useState('');
+  const [startupReady, setStartupReady] = useState(false);
+  const [houseNumber, setHouseNumber] = useState('');
+  const [building, setBuilding] = useState('');
+  const [landmark, setLandmark] = useState('');
+  const [locationSaveRequest, setLocationSaveRequest] = useState(0);
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [cartError, setCartError] = useState('');
+  const [orderId, setOrderId] = useState('');
+  const [orderTotal, setOrderTotal] = useState(0);
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const pendingTransition = useRef<ReturnType<typeof setTimeout> | null>(null);
   const permissionRequestActive = useRef(false);
   const waitingForVoiceAccess = useRef(false);
-  const voiceMode = useRef<'welcome' | 'phone' | 'confirm' | 'name'>('welcome');
+  const voiceMode = useRef<VoiceMode>('welcome');
   const recognizedPhone = useRef('');
-  const speakThenListenRef = useRef<
-    (message: string, mode: 'welcome' | 'phone' | 'confirm' | 'name') => void
-  >(() => undefined);
+  const authIntent = useRef<'signIn' | 'signUp'>('signUp');
+  const authFlowActive = useRef(false);
+  const otpConfirmation = useRef<FirebaseAuthTypes.ConfirmationResult | null>(null);
+  const otpFallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cartRef = useRef<CartItem[]>([]);
+  const orderTotalRef = useRef(0);
+  cartRef.current = cart;
+  orderTotalRef.current = orderTotal;
 
   const beginNativeListening = useCallback(
-    (mode: 'welcome' | 'phone' | 'confirm' | 'name') => {
+    (mode: VoiceMode) => {
     voiceMode.current = mode;
     setIsListening(true);
-    Vibration.vibrate(mode === 'confirm' ? [0, 70, 70, 70] : 90);
-    voiceInput.startListening();
+    voiceInput.startListening(mode);
   }, []);
 
   const speakThenListen = useCallback((
     message: string,
-    mode: 'welcome' | 'phone' | 'confirm' | 'name',
+    mode: VoiceMode,
   ) => {
     let utteranceId: string | number;
     let started = false;
@@ -96,61 +213,267 @@ function VoiceFlowController() {
     // Some Android TTS engines omit tts-finish. Never leave voice users stuck.
     fallbackTimer = setTimeout(startListeningOnce, 8000);
   }, [beginNativeListening]);
-  speakThenListenRef.current = speakThenListen;
-
-  useEffect(() => {
-    PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO).then(
-      granted => {
-        if (granted) {
-          setScreen('WELCOME');
-        }
-      },
-    );
-  }, []);
-
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', async nextState => {
-      if (nextState !== 'active' || !waitingForVoiceAccess.current) {
-        return;
-      }
-
-      const enabled = await voiceInput.isVoiceAccessEnabled();
-      if (enabled) {
-        waitingForVoiceAccess.current = false;
-        setTimeout(() => requestMicrophonePermission(), 500);
-      } else {
-        Tts.speak(
-          'Voice Access is not enabled yet. Enable Voice Access in Accessibility settings, then return to BlinkVoice.',
+  const announceCurrentScreen = useCallback(() => {
+    voiceInput.stopListening();
+    setIsListening(false);
+    Tts.stop().then(() => {
+      if (screen === 'WELCOME') {
+        speakThenListen(
+          `${VOICE_PROMPTS.WELCOME} Say sign in or sign up.`,
+          'welcome',
         );
+      } else if (screen === 'REG_PHONE') {
+        speakThenListen(VOICE_PROMPTS.REG_PHONE, 'phone');
+      } else if (screen === 'REG_NAME') {
+        speakThenListen(
+          'Name registration. Please say your full name.',
+          'name',
+        );
+      } else if (screen === 'OTP_VERIFY') {
+        speakThenListen(
+          authIntent.current === 'signUp'
+            ? 'OTP verification. For this demo, after the vibration speak one two three four five six.'
+            : 'OTP verification. After the vibration, speak the six digit OTP sent by Firebase.',
+          'otp',
+        );
+      } else if (screen === 'LOCATION') {
+        speakThenListen(
+          'Set delivery address. After the vibration, say your house number.',
+          'house',
+        );
+      } else if (screen === 'HOME_MOCK') {
+        speakThenListen(
+          `${VOICE_PROMPTS.HOME_MOCK} Say shop groceries, open cart, or log out.`,
+          'home',
+        );
+      } else if (screen === 'GROCERY_LIST') {
+        speakThenListen(
+          `Grocery products. ${GROCERY_LIST_SPEECH}. Say add, followed by quantity and product. For example, add two rice. You can also say open cart or go home.`,
+          'catalog',
+        );
+      } else if (screen === 'CART') {
+        speakThenListen(
+          `${cartSpeech(cartRef.current)} Say place order, remove followed by a product name, clear cart, continue shopping, or go home.`,
+          'cart',
+        );
+      } else if (screen === 'ORDER_SUCCESS') {
+        speakThenListen(
+          `Order placed successfully. Your Cash on Delivery total is ${orderTotalRef.current} rupees. Say shop again or go home.`,
+          'order_success',
+        );
+      } else {
+        Tts.speak(VOICE_PROMPTS[screen]);
       }
     });
+  }, [screen, speakThenListen]);
 
-    return () => subscription.remove();
+  const completeAuthentication = useCallback(() => {
+    if (!authFlowActive.current) {
+      return;
+    }
+    authFlowActive.current = false;
+    if (otpFallbackTimer.current) {
+      clearTimeout(otpFallbackTimer.current);
+      otpFallbackTimer.current = null;
+    }
+    Vibration.vibrate([0, 120, 80, 120]);
+    Tts.stop().then(() => Tts.speak('Phone verified successfully.'));
+    setOtpError('');
+    setScreen(authIntent.current === 'signUp' ? 'REG_NAME' : 'HOME_MOCK');
+  }, []);
+
+  const startOtpVerification = useCallback(
+    async (digits: string) => {
+      const nationalNumber = digits.replace(/^0+/, '');
+      const phoneNumber = nationalNumber.startsWith('91')
+        ? `+${nationalNumber}`
+        : `+91${nationalNumber}`;
+
+      setOtpError('');
+      setScreen('OTP_VERIFY');
+      authFlowActive.current = true;
+
+      try {
+        const confirmation = await auth().signInWithPhoneNumber(phoneNumber);
+        if (!authFlowActive.current) {
+          return;
+        }
+        otpConfirmation.current = confirmation;
+        Tts.stop().then(() =>
+          Tts.speak(
+            'OTP sent. Waiting for automatic verification. You do not need to see or type the code.',
+          ),
+        );
+        otpFallbackTimer.current = setTimeout(() => {
+          if (!authFlowActive.current) {
+            return;
+          }
+          setOtpError(
+            'Automatic verification is taking longer. TalkBack can read the SMS notification.',
+          );
+          speakThenListen(
+            'Automatic verification is taking longer. Open the SMS notification with TalkBack, remember the six digit code, return to BlinkVoice, and speak the code after the vibration.',
+            'otp',
+          );
+        }, 45000);
+      } catch (error: unknown) {
+        // Firebase may finish automatic verification through
+        // onAuthStateChanged before signInWithPhoneNumber settles. Once the
+        // flow is completed, this stale request must not navigate backwards.
+        if (!authFlowActive.current) {
+          return;
+        }
+        authFlowActive.current = false;
+        const firebaseCode =
+          typeof error === 'object' && error !== null && 'code' in error
+            ? String(error.code)
+            : 'auth/unknown';
+        const firebaseMessage =
+          typeof error === 'object' && error !== null && 'message' in error
+            ? String(error.message)
+            : 'Firebase did not provide an error message.';
+        console.warn('Firebase phone authentication failed', {
+          code: firebaseCode,
+          message: firebaseMessage,
+        });
+
+        const spokenError =
+          firebaseCode === 'auth/too-many-requests'
+            ? 'Firebase temporarily blocked OTP requests because too many attempts were made. Please wait and try again later.'
+            : firebaseCode === 'auth/invalid-phone-number'
+              ? 'Firebase rejected this mobile number. Please use a valid Indian mobile number.'
+              : firebaseCode === 'auth/app-not-authorized' ||
+                  firebaseCode === 'auth/invalid-app-credential'
+                ? 'Firebase cannot verify this Android app. Add the debug SHA fingerprints in Firebase, download the updated Google services file, and rebuild the app.'
+                : `Firebase could not send the OTP. Error ${firebaseCode.replace('auth/', '')}.`;
+        setOtpError(`${spokenError} Tap anywhere after the configuration is fixed.`);
+        Tts.stop().then(() => Tts.speak(spokenError));
+        Vibration.vibrate([0, 120, 80, 120, 80, 120]);
+      }
+    },
+    [speakThenListen],
+  );
+
+  const placeCodOrder = useCallback(async () => {
+    const items = cartRef.current;
+    if (items.length === 0) {
+      setCartError('Your cart is empty. Add groceries before placing an order.');
+      Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+      return;
+    }
+
+    const total = items.reduce(
+      (sum, item) => sum + item.price * item.quantity,
+      0,
+    );
+    setCartError('');
+    try {
+      const saved = await AsyncStorage.getItem(COMPLETED_PROFILE_KEY);
+      const savedProfile = saved
+        ? (JSON.parse(saved) as {address?: SavedAddress; phone?: string})
+        : undefined;
+      const customerPhone = (
+        phone ||
+        savedProfile?.phone ||
+        auth().currentUser?.phoneNumber ||
+        ''
+      ).replace(/\D/g, '');
+      if (!customerPhone) {
+        throw new Error('Customer phone number is unavailable.');
+      }
+
+      const orderReference = database().ref(`orders/${customerPhone}`).push();
+      const publicOrderId = (orderReference.key || String(Date.now())).slice(-8).toUpperCase();
+      await orderReference.set({
+        address: savedProfile?.address || null,
+        createdAt: database.ServerValue.TIMESTAMP,
+        customerName: name.trim() || 'Friend',
+        customerPhone,
+        items: items.map(item => ({
+          id: item.id,
+          name: item.name,
+          price: item.price,
+          quantity: item.quantity,
+          unit: item.unit,
+        })),
+        orderId: publicOrderId,
+        paymentMethod: 'CASH_ON_DELIVERY',
+        status: 'PLACED',
+        total,
+      });
+
+      setOrderId(publicOrderId);
+      setOrderTotal(total);
+      setCart([]);
+      setScreen('ORDER_SUCCESS');
+      Vibration.vibrate([0, 120, 80, 120]);
+    } catch (error: unknown) {
+      const message =
+        'The order could not be saved to Firebase. Your cart is unchanged. Check the database connection and tap anywhere to retry.';
+      console.warn('COD order persistence failed', error);
+      setCartError(message);
+      Tts.stop().then(() => Tts.speak(message));
+      Vibration.vibrate([0, 120, 80, 120, 80, 120]);
+    }
+  }, [name, phone]);
+
+  useEffect(() => {
+    const unsubscribe = auth().onAuthStateChanged(user => {
+      if (user && authFlowActive.current) {
+        completeAuthentication();
+      }
+    });
+    return unsubscribe;
+  }, [completeAuthentication]);
+
+  useEffect(() => {
+    Promise.all([
+      AsyncStorage.getItem(COMPLETED_PROFILE_KEY),
+      PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO),
+      voiceInput.isVoiceAccessEnabled(),
+    ]).then(([savedProfile, granted, voiceAccessEnabled]) => {
+      const firebaseUser = auth().currentUser;
+      if (savedProfile || firebaseUser) {
+        try {
+          const profile = savedProfile
+            ? (JSON.parse(savedProfile) as {name?: string; phone?: string})
+            : undefined;
+          setName(profile?.name?.trim() || 'Friend');
+          setPhone(
+            profile?.phone || firebaseUser?.phoneNumber?.replace(/\D/g, '') || '',
+          );
+        } catch {
+          setName('Friend');
+        }
+        setScreen('HOME_MOCK');
+        setStartupReady(true);
+        return;
+      }
+      if (voiceAccessEnabled) {
+        const message =
+          'Google Voice Access is using the microphone and blocking BlinkVoice commands. TalkBack can stay on. Accessibility settings will open. Turn Voice Access off, then return to BlinkVoice.';
+        setPermissionError(message);
+        waitingForVoiceAccess.current = true;
+        Tts.speak(message);
+        setTimeout(() => voiceInput.openVoiceAccessSettings(), 5000);
+      } else if (granted) {
+        setScreen('WELCOME');
+      }
+      setStartupReady(true);
+    });
   }, []);
 
   useEffect(() => {
+    if (!startupReady) {
+      return;
+    }
     let active = true;
 
     Vibration.vibrate(80);
     Tts.getInitStatus()
       .then(() => {
         if (active) {
-          Tts.stop();
-          if (screen === 'WELCOME') {
-            speakThenListenRef.current(
-              `${VOICE_PROMPTS.WELCOME} Say sign in or sign up.`,
-              'welcome',
-            );
-          } else if (screen === 'REG_PHONE') {
-            speakThenListenRef.current(VOICE_PROMPTS.REG_PHONE, 'phone');
-          } else if (screen === 'REG_NAME') {
-            speakThenListenRef.current(
-              'Name registration. Please say your full name.',
-              'name',
-            );
-          } else {
-            Tts.speak(VOICE_PROMPTS[screen]);
-          }
+          announceCurrentScreen();
         }
       })
       .catch(() => {
@@ -160,7 +483,7 @@ function VoiceFlowController() {
     return () => {
       active = false;
     };
-  }, [screen]);
+  }, [screen, announceCurrentScreen, startupReady]);
 
   useEffect(() => {
     if (screen !== 'PERMISSION_INTRO') {
@@ -178,6 +501,14 @@ function VoiceFlowController() {
   }, [screen]);
 
   useEffect(() => {
+    const readySubscription = DeviceEventEmitter.addListener(
+      'voiceInputReady',
+      () => {
+        Vibration.vibrate(
+          voiceMode.current === 'confirm' ? [0, 70, 70, 70] : 140,
+        );
+      },
+    );
     const resultSubscription = DeviceEventEmitter.addListener(
       'voiceInputResult',
       (spoken: string) => {
@@ -186,8 +517,10 @@ function VoiceFlowController() {
 
         if (voiceMode.current === 'welcome') {
           if (/\b(sign up|signup|register|new account)\b/.test(command)) {
+            authIntent.current = 'signUp';
             setScreen('SIGN_UP');
           } else if (/\b(sign in|signin|login|log in)\b/.test(command)) {
+            authIntent.current = 'signIn';
             setName(currentName => currentName.trim() || 'Friend');
             setScreen('SIGN_IN');
           } else {
@@ -199,12 +532,191 @@ function VoiceFlowController() {
           return;
         }
 
+        if (voiceMode.current === 'home') {
+          if (/\b(shop|shopping|groceries|grocery|products|browse)\b/.test(command)) {
+            setScreen('GROCERY_LIST');
+          } else if (/\b(cart|basket)\b/.test(command)) {
+            setScreen('CART');
+          } else if (/\b(log out|logout|sign out)\b/.test(command)) {
+            voiceInput.stopListening();
+            setIsListening(false);
+            Promise.all([
+              auth().currentUser ? auth().signOut() : Promise.resolve(),
+              AsyncStorage.removeItem(COMPLETED_PROFILE_KEY),
+            ]).then(() => {
+              setPhone('');
+              setName('');
+              setHouseNumber('');
+              setBuilding('');
+              setLandmark('');
+              setScreen('WELCOME');
+              Vibration.vibrate([0, 120, 80, 120]);
+            });
+          } else {
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+          }
+          return;
+        }
+
+        if (voiceMode.current === 'catalog') {
+          if (/\b(cart|basket)\b/.test(command)) {
+            setScreen('CART');
+            return;
+          }
+          if (/\b(home|main menu)\b/.test(command)) {
+            setScreen('HOME_MOCK');
+            return;
+          }
+          if (/\b(repeat|read|list|products)\b/.test(command) && !/\badd\b/.test(command)) {
+            speakThenListen(
+              `${GROCERY_LIST_SPEECH}. Say add, quantity, and product.`,
+              'catalog',
+            );
+            return;
+          }
+
+          const product = findProduct(command);
+          if (/\b(add|buy|need|want)\b/.test(command) && product) {
+            const quantity = quantityFromSpeech(command);
+            setCart(current => {
+              const existing = current.find(item => item.id === product.id);
+              if (existing) {
+                return current.map(item =>
+                  item.id === product.id
+                    ? {...item, quantity: item.quantity + quantity}
+                    : item,
+                );
+              }
+              return [...current, {...product, quantity}];
+            });
+            setCartError('');
+            Vibration.vibrate([0, 100, 70, 100]);
+            speakThenListen(
+              `Added ${quantity} ${product.name} to your cart. Say another product, or say open cart.`,
+              'catalog',
+            );
+          } else {
+            setCartError('Product command not recognized.');
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+          }
+          return;
+        }
+
+        if (voiceMode.current === 'cart') {
+          if (/\b(continue shopping|shop|products|groceries)\b/.test(command)) {
+            setScreen('GROCERY_LIST');
+            return;
+          }
+          if (/\b(home|main menu)\b/.test(command)) {
+            setScreen('HOME_MOCK');
+            return;
+          }
+          if (/\b(clear|empty)\b/.test(command)) {
+            setCart([]);
+            setCartError('');
+            speakThenListen('Your cart is now empty. Say continue shopping or go home.', 'cart');
+            return;
+          }
+          if (/\b(remove|delete)\b/.test(command)) {
+            const product = findProduct(command);
+            if (product && cartRef.current.some(item => item.id === product.id)) {
+              setCart(current => current.filter(item => item.id !== product.id));
+              speakThenListen(`Removed ${product.name}. Say place order or continue shopping.`, 'cart');
+            } else {
+              setCartError('That product is not in your cart.');
+              Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            }
+            return;
+          }
+          if (/\b(place order|checkout|confirm order|order now)\b/.test(command)) {
+            if (cartRef.current.length === 0) {
+              setCartError('Your cart is empty.');
+              Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+              return;
+            }
+            speakThenListen(
+              `${cartSpeech(cartRef.current)} Payment is Cash on Delivery. Say yes to place this order, or no to return to your cart.`,
+              'order_confirm',
+            );
+            return;
+          }
+          Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+          return;
+        }
+
+        if (voiceMode.current === 'order_confirm') {
+          if (/\b(yes|confirm|place|okay|ok)\b/.test(command)) {
+            placeCodOrder();
+          } else if (/\b(no|cancel|back)\b/.test(command)) {
+            speakThenListen('Order not placed. You are back in your cart.', 'cart');
+          } else {
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+          }
+          return;
+        }
+
+        if (voiceMode.current === 'order_success') {
+          if (/\b(shop again|shop|groceries|products)\b/.test(command)) {
+            setScreen('GROCERY_LIST');
+          } else if (/\b(home|main menu)\b/.test(command)) {
+            setScreen('HOME_MOCK');
+          } else {
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+          }
+          return;
+        }
+
+        if (voiceMode.current === 'otp') {
+          const otp = digitsFromSpeech(spoken);
+          if (otp.length !== 6) {
+            setOtpError('Please speak the complete six digit OTP.');
+            speakThenListen(
+              'I could not hear six digits. Please speak the complete six digit OTP.',
+              'otp',
+            );
+            return;
+          }
+
+          if (authIntent.current === 'signUp') {
+            if (otp === '123456') {
+              completeAuthentication();
+            } else {
+              setOtpError('Incorrect demo OTP. Tap anywhere to try again.');
+              Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            }
+            return;
+          }
+
+          if (!otpConfirmation.current) {
+            setOtpError('OTP service is still preparing. Tap anywhere to try again.');
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            return;
+          }
+
+          otpConfirmation.current
+            .confirm(otp)
+            .then(() => completeAuthentication())
+            .catch(() => {
+              // Ignore a stale confirmation error if Firebase's auth listener
+              // has already completed the OTP flow.
+              if (!authFlowActive.current) {
+                return;
+              }
+              setOtpError('That OTP was incorrect or expired. Please try again.');
+              speakThenListen(
+                'That OTP was incorrect or expired. Please speak the six digit code again.',
+                'otp',
+              );
+            });
+          return;
+        }
+
         if (voiceMode.current === 'name') {
           const spokenName = spoken.trim().replace(/[^a-zA-Z '-]/g, '');
           if (spokenName.length >= 2) {
             setName(spokenName);
             Vibration.vibrate([0, 110, 90, 110]);
-            setScreen('HOME_MOCK');
+            setScreen('LOCATION');
           } else {
             speakThenListen(
               'I could not hear your name clearly. Please say your full name again.',
@@ -214,12 +726,58 @@ function VoiceFlowController() {
           return;
         }
 
+        if (voiceMode.current === 'house') {
+          const value = spoken.trim();
+          if (!value) {
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            return;
+          }
+          setHouseNumber(value);
+          speakThenListen(
+            `House number ${value}. Now say your building or apartment name.`,
+            'building',
+          );
+          return;
+        }
+
+        if (voiceMode.current === 'building') {
+          const value = spoken.trim();
+          if (!value) {
+            Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            return;
+          }
+          setBuilding(value);
+          speakThenListen(
+            `Building ${value}. Now say a nearby landmark, or say skip.`,
+            'landmark',
+          );
+          return;
+        }
+
+        if (voiceMode.current === 'landmark') {
+          const skipped = /\b(skip|none|no landmark|not applicable)\b/i.test(spoken);
+          setLandmark(skipped ? '' : spoken.trim());
+          Vibration.vibrate([0, 120, 80, 120]);
+          Tts.stop().then(() =>
+            Tts.speak('Address fields completed. Saving your profile securely.'),
+          );
+          setLocationSaveRequest(current => current + 1);
+          return;
+        }
+
         if (voiceMode.current === 'confirm') {
           const answer = command;
           if (/\b(yes|yeah|correct|confirm|okay|ok)\b/.test(answer)) {
             Vibration.vibrate([0, 110, 90, 110]);
             setPhoneError('');
-            setScreen('REG_NAME');
+            if (authIntent.current === 'signUp') {
+              otpConfirmation.current = null;
+              authFlowActive.current = true;
+              setOtpError('');
+              setScreen('OTP_VERIFY');
+            } else {
+              startOtpVerification(recognizedPhone.current);
+            }
           } else if (/\b(no|wrong|retry|again)\b/.test(answer)) {
             recognizedPhone.current = '';
             setPhone('');
@@ -237,34 +795,13 @@ function VoiceFlowController() {
           return;
         }
 
-        const expandedSpoken = spoken
-          .toLowerCase()
-          .replace(
-            /\btriple\s+(zero|oh|one|two|three|four|five|six|seven|eight|nine|\d)\b/g,
-            '$1 $1 $1',
-          )
-          .replace(
-            /\bdouble\s+(zero|oh|one|two|three|four|five|six|seven|eight|nine|\d)\b/g,
-            '$1 $1',
-          );
-        const digits = expandedSpoken
-          .replace(/zero|oh/g, '0')
-          .replace(/one/g, '1')
-          .replace(/two|to|too/g, '2')
-          .replace(/three/g, '3')
-          .replace(/four|for/g, '4')
-          .replace(/five/g, '5')
-          .replace(/six/g, '6')
-          .replace(/seven/g, '7')
-          .replace(/eight|ate/g, '8')
-          .replace(/nine/g, '9')
-          .replace(/\D/g, '');
+        const digits = normalizeIndianMobileNumber(digitsFromSpeech(spoken));
 
-        if (digits.length < 7) {
+        if (digits.length !== 10 || !/^[6-9]/.test(digits)) {
           setPhone('');
-          setPhoneError('I could not hear a complete mobile number. Please try again.');
+          setPhoneError('Please say a valid 10 digit Indian mobile number.');
           speakThenListen(
-            'I could not hear a complete mobile number. Please say it again, one digit at a time.',
+            'I could not hear a valid 10 digit Indian mobile number. Please say it again, one digit at a time.',
             'phone',
           );
           return;
@@ -280,17 +817,27 @@ function VoiceFlowController() {
         );
       },
     );
-    const errorSubscription = DeviceEventEmitter.addListener('voiceInputError', () => {
+    const errorSubscription = DeviceEventEmitter.addListener('voiceInputError', (value: string) => {
       setIsListening(false);
-      setPhoneError('I could not hear you. Listening again.');
-      speakThenListen('I could not hear you. Please try again.', voiceMode.current);
+      const errorCode = Number(value);
+      const message =
+        errorCode === 8
+          ? 'The Android speech service is busy. Make sure Google Voice Access is off. I will try again.'
+          : errorCode === 6 || errorCode === 7
+            ? 'I did not hear a clear response. Please try again.'
+            : 'Voice recognition was interrupted. Please try again.';
+      setPhoneError(message);
+      // Do not create a spoken retry loop. The error vibration tells the user
+      // to tap anywhere when they are ready to hear the prompt and try again.
+      Vibration.vibrate([0, 90, 70, 90, 70, 90]);
     });
 
     return () => {
+      readySubscription.remove();
       resultSubscription.remove();
       errorSubscription.remove();
     };
-  }, [speakThenListen]);
+  }, [completeAuthentication, placeCodOrder, speakThenListen, startOtpVerification]);
 
   useEffect(() => {
     fadeAnim.setValue(0);
@@ -306,8 +853,7 @@ function VoiceFlowController() {
       return;
     }
 
-    const destination = screen === 'SIGN_IN' ? 'HOME_MOCK' : 'LOCATION';
-    const timer = setTimeout(() => setScreen(destination), 2500);
+    const timer = setTimeout(() => setScreen('REG_PHONE'), 2500);
     return () => clearTimeout(timer);
   }, [screen]);
 
@@ -315,6 +861,9 @@ function VoiceFlowController() {
     return () => {
       if (pendingTransition.current) {
         clearTimeout(pendingTransition.current);
+      }
+      if (otpFallbackTimer.current) {
+        clearTimeout(otpFallbackTimer.current);
       }
     };
   }, []);
@@ -327,7 +876,10 @@ function VoiceFlowController() {
   };
 
   const requestMicrophonePermission = async () => {
-    if (permissionRequestActive.current || waitingForVoiceAccess.current) {
+    if (
+      permissionRequestActive.current ||
+      waitingForVoiceAccess.current
+    ) {
       return;
     }
 
@@ -338,11 +890,10 @@ function VoiceFlowController() {
     await Tts.stop();
 
     try {
-      const voiceAccessEnabled =
-        await voiceInput.isVoiceAccessEnabled();
-      if (!voiceAccessEnabled) {
+      const voiceAccessEnabled = await voiceInput.isVoiceAccessEnabled();
+      if (voiceAccessEnabled) {
         const setupMessage =
-          'Voice Access is not enabled. Android Accessibility settings will open now. Select Voice Access and turn it on, then return to BlinkVoice.';
+          'Google Voice Access is using the microphone and blocking BlinkVoice commands. TalkBack can stay enabled. Accessibility settings will open now. Turn Voice Access off, then return to BlinkVoice.';
         setPermissionError(setupMessage);
         Tts.speak(setupMessage);
         waitingForVoiceAccess.current = true;
@@ -381,6 +932,30 @@ function VoiceFlowController() {
     setName(currentName => currentName.trim() || 'Friend');
     setScreen('HOME_MOCK');
   };
+
+  const saveCompletedProfile = useCallback(
+    async (address: SavedAddress) => {
+      const normalizedPhone = phone.replace(/\D/g, '');
+      if (!normalizedPhone) {
+        throw new Error('A phone number is required before saving.');
+      }
+
+      const profile = {
+        address,
+        name: name.trim() || 'Friend',
+        phone: normalizedPhone,
+        updatedAt: database.ServerValue.TIMESTAMP,
+      };
+      await database().ref(`users/${normalizedPhone}`).set(profile);
+      await AsyncStorage.setItem(
+        COMPLETED_PROFILE_KEY,
+        JSON.stringify({...profile, updatedAt: Date.now()}),
+      );
+      Vibration.vibrate([0, 120, 80, 120]);
+      setScreen('HOME_MOCK');
+    },
+    [name, phone],
+  );
 
   const runWithTransition = (after: () => void) => {
     setSubmitting(true);
@@ -446,21 +1021,37 @@ function VoiceFlowController() {
       <KeyboardAvoidingView
         style={styles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <Animated.View
-          style={[
-            styles.animatedScreen,
-            {
-              opacity: fadeAnim,
-              transform: [
-                {
-                  translateY: fadeAnim.interpolate({
-                    inputRange: [0, 1],
-                    outputRange: [12, 0],
-                  }),
-                },
-              ],
-            },
-          ]}>
+        <Pressable
+          accessible={screen !== 'LOCATION' && screen !== 'PERMISSION_INTRO'}
+          accessibilityRole={screen === 'LOCATION' ? undefined : 'button'}
+          accessibilityLabel={
+            screen === 'LOCATION' ? undefined : 'Replay screen instructions'
+          }
+          accessibilityHint={
+            screen === 'LOCATION'
+              ? undefined
+              : 'Double-tap anywhere to hear this screen again'
+          }
+          disabled={screen === 'PERMISSION_INTRO' || screen === 'LOCATION'}
+          onPress={
+            screen === 'LOCATION' ? undefined : announceCurrentScreen
+          }
+          style={styles.animatedScreen}>
+          <Animated.View
+            style={[
+              styles.animatedScreen,
+              {
+                opacity: fadeAnim,
+                transform: [
+                  {
+                    translateY: fadeAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [12, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}>
           {screen === 'PERMISSION_INTRO' && (
             <PermissionView
               busy={permissionBusy}
@@ -474,7 +1065,16 @@ function VoiceFlowController() {
           )}
 
           {screen === 'LOCATION' && (
-            <LocationScreen onSave={() => setScreen('REG_PHONE')} />
+            <LocationScreen
+              building={building}
+              houseNumber={houseNumber}
+              landmark={landmark}
+              onBuildingChange={setBuilding}
+              onHouseNumberChange={setHouseNumber}
+              onLandmarkChange={setLandmark}
+              onSave={saveCompletedProfile}
+              saveRequest={locationSaveRequest}
+            />
           )}
 
           {screen === 'SIGN_IN' && <SignInScreen />}
@@ -491,6 +1091,14 @@ function VoiceFlowController() {
             </SignUpScreen>
           )}
 
+          {screen === 'OTP_VERIFY' && (
+            <OtpVerificationScreen
+              demo={authIntent.current === 'signUp'}
+              error={otpError}
+              listening={isListening}
+            />
+          )}
+
           {screen === 'REG_NAME' && (
             <SignUpScreen stage="name">
               <NameRegistrationScreen
@@ -504,7 +1112,22 @@ function VoiceFlowController() {
           {screen === 'HOME_MOCK' && (
             <HomeView name={name} />
           )}
-        </Animated.View>
+
+          {screen === 'GROCERY_LIST' && (
+            <GroceryListScreen
+              cartCount={cart.reduce((sum, item) => sum + item.quantity, 0)}
+            />
+          )}
+
+          {screen === 'CART' && (
+            <CartScreen error={cartError} items={cart} />
+          )}
+
+          {screen === 'ORDER_SUCCESS' && (
+            <OrderSuccessScreen orderId={orderId} total={orderTotal} />
+          )}
+          </Animated.View>
+        </Pressable>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -816,12 +1439,12 @@ function HomeScreen({name, onBack}: {name: string; onBack: () => void}) {
       <Text accessibilityRole="header" style={styles.homeTitle}>
         Welcome to BlinkVoice, {name}!
       </Text>
-      <Text style={styles.homeMessage}>Your smart pantry is ready.</Text>
+      <Text style={styles.homeMessage}>Your accessible grocery app is ready.</Text>
       <View style={styles.statusCard}>
         <Text style={styles.statusLabel}>ACCOUNT STATUS</Text>
         <Text style={styles.statusValue}>Setup complete</Text>
         <Text style={styles.statusDescription}>
-          You can now start adding pantry items.
+          You can now start ordering grocery items.
         </Text>
       </View>
       <ActionButton
