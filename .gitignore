@@ -66,6 +66,17 @@ yarn-error.log
 # testing
 /coverage
 
+# Local Mappls credential (never commit this file)
+/src/config/mappls.local.ts
+/src/config/mappls-auth.local.ts
+
+# Local development and device-verification artifacts
+/Microsoft/
+/metro.log
+/device-*.png
+/location-*.png
+/readable-location.png
+
 # Yarn
 .yarn/*
 !.yarn/patches
