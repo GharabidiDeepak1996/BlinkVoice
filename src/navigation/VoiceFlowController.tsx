@@ -1,7 +1,7 @@
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import Tts from 'react-native-tts';
 import auth, {type FirebaseAuthTypes} from '@react-native-firebase/auth';
-import database from '@react-native-firebase/database';
+import database, {firebase as databaseFirebase} from '@react-native-firebase/database';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   ActivityIndicator,
@@ -40,6 +40,7 @@ import {
   GROCERY_PRODUCTS,
   findProduct,
   type CartItem,
+  type GroceryProduct,
 } from '../data/groceryProducts';
 
 type VoiceMode =
@@ -58,10 +59,26 @@ type VoiceMode =
   | 'order_success';
 
 const COMPLETED_PROFILE_KEY = 'blinkvoice.completedProfile';
-const GROCERY_LIST_SPEECH = GROCERY_PRODUCTS.map(
-  (product, index) =>
-    `${index + 1}, ${product.name}, ${product.unit}, ${product.price} rupees`,
-).join('. ');
+const LOGIN_SESSION_KEY = 'blinkvoice.loginSession';
+const DEMO_OTP_ENABLED = true;
+const DEMO_OTP = '123456';
+const PRODUCTS_PER_PAGE = 3;
+const FIREBASE_DATABASE_URL =
+  'https://blinkvoice-94242-default-rtdb.firebaseio.com';
+
+function blinkVoiceDatabase() {
+  return databaseFirebase.app().database(FIREBASE_DATABASE_URL);
+}
+
+async function speakWithUtteranceId(message: string) {
+  // react-native-tts declares a synchronous ID, but Android resolves the
+  // native Promise with the real utterance ID after it has been queued.
+  const result = Tts.speak(message) as unknown as
+    | string
+    | number
+    | Promise<string | number>;
+  return String(await Promise.resolve(result));
+}
 
 function cartSpeech(items: CartItem[]) {
   if (items.length === 0) {
@@ -154,6 +171,9 @@ function VoiceFlowController() {
   const [cartError, setCartError] = useState('');
   const [orderId, setOrderId] = useState('');
   const [orderTotal, setOrderTotal] = useState(0);
+  const [products, setProducts] = useState<GroceryProduct[]>(GROCERY_PRODUCTS);
+  const [highlightedProductId, setHighlightedProductId] = useState<string | null>(null);
+  const [catalogPage, setCatalogPage] = useState(0);
 
   const fadeAnim = useRef(new Animated.Value(0)).current;
   const pendingTransition = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -167,8 +187,34 @@ function VoiceFlowController() {
   const otpFallbackTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cartRef = useRef<CartItem[]>([]);
   const orderTotalRef = useRef(0);
+  const productsRef = useRef<GroceryProduct[]>(GROCERY_PRODUCTS);
+  const catalogNarrationCleanup = useRef<(() => void) | null>(null);
+  const catalogPageRef = useRef(0);
+  const lastAddedProductRef = useRef('');
   cartRef.current = cart;
   orderTotalRef.current = orderTotal;
+  productsRef.current = products;
+
+  useEffect(() => {
+    blinkVoiceDatabase()
+      .ref('products')
+      .once('value')
+      .then(snapshot => {
+        const value = snapshot.val() as Record<string, GroceryProduct> | null;
+        if (!value) {
+          return;
+        }
+        const remoteProducts = Object.values(value).filter(
+          product => product?.id && product?.name,
+        );
+        if (remoteProducts.length > 0) {
+          setProducts(remoteProducts);
+        }
+      })
+      .catch(error => {
+        console.warn('Using local grocery catalog because Firebase could not load products.', error);
+      });
+  }, []);
 
   const beginNativeListening = useCallback(
     (mode: VoiceMode) => {
@@ -181,7 +227,9 @@ function VoiceFlowController() {
     message: string,
     mode: VoiceMode,
   ) => {
-    let utteranceId: string | number;
+    catalogNarrationCleanup.current?.();
+    setHighlightedProductId(null);
+    let utteranceId = '';
     let started = false;
     let fallbackTimer: ReturnType<typeof setTimeout>;
     let finishSubscription: {remove: () => void} | undefined;
@@ -209,10 +257,82 @@ function VoiceFlowController() {
       'tts-finish',
       onFinish,
     ) as unknown as {remove: () => void};
-    utteranceId = Tts.speak(message);
-    // Some Android TTS engines omit tts-finish. Never leave voice users stuck.
-    fallbackTimer = setTimeout(startListeningOnce, 8000);
+    speakWithUtteranceId(message)
+      .then(id => {
+        utteranceId = id;
+        // Some Android TTS engines omit tts-finish. Never leave voice users stuck.
+        fallbackTimer = setTimeout(startListeningOnce, 15000);
+      })
+      .catch(startListeningOnce);
   }, [beginNativeListening]);
+
+  const speakCatalogThenListen = useCallback((mode: 'home' | 'catalog', page = catalogPageRef.current) => {
+    catalogNarrationCleanup.current?.();
+    const utteranceProducts = new Map<string, string>();
+    let finalUtteranceId = '';
+    let completed = false;
+    let fallbackTimer: ReturnType<typeof setTimeout>;
+
+    const cleanup = () => {
+      startSubscription.remove();
+      finishSubscription.remove();
+      clearTimeout(fallbackTimer);
+      if (catalogNarrationCleanup.current === cleanup) {
+        catalogNarrationCleanup.current = null;
+      }
+    };
+    const finishNarration = () => {
+      if (completed) {
+        return;
+      }
+      completed = true;
+      cleanup();
+      setHighlightedProductId(null);
+      setTimeout(() => beginNativeListening(mode), 700);
+    };
+    const startSubscription = Tts.addEventListener(
+      'tts-start',
+      (event: {utteranceId: string | number}) => {
+        const productId = utteranceProducts.get(String(event.utteranceId));
+        setHighlightedProductId(productId ?? null);
+      },
+    ) as unknown as {remove: () => void};
+    const finishSubscription = Tts.addEventListener(
+      'tts-finish',
+      (event: {utteranceId: string | number}) => {
+        if (String(event.utteranceId) === finalUtteranceId) {
+          finishNarration();
+        }
+      },
+    ) as unknown as {remove: () => void};
+    catalogNarrationCleanup.current = cleanup;
+
+    Tts.stop().then(async () => {
+      await speakWithUtteranceId(
+        mode === 'home'
+          ? `${VOICE_PROMPTS.HOME_MOCK} Grocery products.`
+          : 'Grocery products.',
+      );
+      const pageStart = page * PRODUCTS_PER_PAGE;
+      const pageProducts = productsRef.current.slice(
+        pageStart,
+        pageStart + PRODUCTS_PER_PAGE,
+      );
+      for (const [index, product] of pageProducts.entries()) {
+        const utteranceId = await speakWithUtteranceId(
+          `${pageStart + index + 1}. ${product.name}, ${product.unit}. ${product.description} M R P ${product.mrp} rupees. Offer price ${product.offerPrice} rupees. Expires ${product.expiryDate}.`,
+        );
+        utteranceProducts.set(utteranceId, product.id);
+      }
+      finalUtteranceId = await speakWithUtteranceId(
+        pageStart + PRODUCTS_PER_PAGE < productsRef.current.length
+          ? 'To hear the next three items, say more products. To add an item, say add, quantity, and product name. For example, add sugar.'
+          : 'These are the final products. Say more products to return to the first three. To add an item, say add, quantity, and product name.',
+      );
+      fallbackTimer = setTimeout(finishNarration, 90000);
+    }).catch(finishNarration);
+  }, [beginNativeListening]);
+
   const announceCurrentScreen = useCallback(() => {
     voiceInput.stopListening();
     setIsListening(false);
@@ -231,7 +351,7 @@ function VoiceFlowController() {
         );
       } else if (screen === 'OTP_VERIFY') {
         speakThenListen(
-          authIntent.current === 'signUp'
+          DEMO_OTP_ENABLED
             ? 'OTP verification. For this demo, after the vibration speak one two three four five six.'
             : 'OTP verification. After the vibration, speak the six digit OTP sent by Firebase.',
           'otp',
@@ -242,18 +362,12 @@ function VoiceFlowController() {
           'house',
         );
       } else if (screen === 'HOME_MOCK') {
-        speakThenListen(
-          `${VOICE_PROMPTS.HOME_MOCK} Say shop groceries, open cart, or log out.`,
-          'home',
-        );
+        speakCatalogThenListen('home');
       } else if (screen === 'GROCERY_LIST') {
-        speakThenListen(
-          `Grocery products. ${GROCERY_LIST_SPEECH}. Say add, followed by quantity and product. For example, add two rice. You can also say open cart or go home.`,
-          'catalog',
-        );
+        speakCatalogThenListen('catalog');
       } else if (screen === 'CART') {
         speakThenListen(
-          `${cartSpeech(cartRef.current)} Say place order, remove followed by a product name, clear cart, continue shopping, or go home.`,
+          `${lastAddedProductRef.current ? `${lastAddedProductRef.current} Cart review.` : ''} ${cartSpeech(cartRef.current)} Say place order, remove followed by a product name, clear cart, continue shopping, or go home.`,
           'cart',
         );
       } else if (screen === 'ORDER_SUCCESS') {
@@ -265,7 +379,7 @@ function VoiceFlowController() {
         Tts.speak(VOICE_PROMPTS[screen]);
       }
     });
-  }, [screen, speakThenListen]);
+  }, [screen, speakCatalogThenListen, speakThenListen]);
 
   const completeAuthentication = useCallback(() => {
     if (!authFlowActive.current) {
@@ -382,7 +496,9 @@ function VoiceFlowController() {
         throw new Error('Customer phone number is unavailable.');
       }
 
-      const orderReference = database().ref(`orders/${customerPhone}`).push();
+      const orderReference = blinkVoiceDatabase()
+        .ref(`orders/${customerPhone}`)
+        .push();
       const publicOrderId = (orderReference.key || String(Date.now())).slice(-8).toUpperCase();
       await orderReference.set({
         address: savedProfile?.address || null,
@@ -417,6 +533,40 @@ function VoiceFlowController() {
     }
   }, [name, phone]);
 
+  const completeDemoOtp = useCallback(async () => {
+    const normalizedPhone = (phone || recognizedPhone.current).replace(/\D/g, '');
+    if (!normalizedPhone) {
+      setOtpError('Mobile number is missing. Please restart the login flow.');
+      return;
+    }
+
+    authFlowActive.current = false;
+    if (otpFallbackTimer.current) {
+      clearTimeout(otpFallbackTimer.current);
+      otpFallbackTimer.current = null;
+    }
+    const session = {
+      authMode: 'DEMO_OTP',
+      phone: normalizedPhone,
+      signedInAt: Date.now(),
+    };
+    await AsyncStorage.setItem(LOGIN_SESSION_KEY, JSON.stringify(session));
+    blinkVoiceDatabase()
+      .ref(`users/${normalizedPhone}`)
+      .update({
+        authMode: 'DEMO_OTP',
+        lastLoginAt: database.ServerValue.TIMESTAMP,
+        phone: normalizedPhone,
+      })
+      .catch(error => {
+        console.warn('Demo login metadata could not be saved', error);
+      });
+
+    setOtpError('');
+    Vibration.vibrate([0, 120, 80, 120]);
+    setScreen(authIntent.current === 'signUp' ? 'REG_NAME' : 'HOME_MOCK');
+  }, [phone]);
+
   useEffect(() => {
     const unsubscribe = auth().onAuthStateChanged(user => {
       if (user && authFlowActive.current) {
@@ -429,15 +579,18 @@ function VoiceFlowController() {
   useEffect(() => {
     Promise.all([
       AsyncStorage.getItem(COMPLETED_PROFILE_KEY),
+      AsyncStorage.getItem(LOGIN_SESSION_KEY),
       PermissionsAndroid.check(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO),
       voiceInput.isVoiceAccessEnabled(),
-    ]).then(([savedProfile, granted, voiceAccessEnabled]) => {
+    ]).then(([savedProfile, savedSession, granted, voiceAccessEnabled]) => {
       const firebaseUser = auth().currentUser;
-      if (savedProfile || firebaseUser) {
+      if (savedProfile || savedSession || firebaseUser) {
         try {
           const profile = savedProfile
             ? (JSON.parse(savedProfile) as {name?: string; phone?: string})
-            : undefined;
+            : savedSession
+              ? (JSON.parse(savedSession) as {name?: string; phone?: string})
+              : undefined;
           setName(profile?.name?.trim() || 'Friend');
           setPhone(
             profile?.phone || firebaseUser?.phoneNumber?.replace(/\D/g, '') || '',
@@ -533,7 +686,34 @@ function VoiceFlowController() {
         }
 
         if (voiceMode.current === 'home') {
-          if (/\b(shop|shopping|groceries|grocery|products|browse)\b/.test(command)) {
+          const product = findProduct(command, productsRef.current);
+          if (/\b(add|buy|need|want)\b/.test(command) && product) {
+            if (!product.available || product.isExpired) {
+              speakThenListen(`${product.name} is currently unavailable. Say another product.`, 'home');
+              return;
+            }
+            const quantity = quantityFromSpeech(command);
+            setCart(current => {
+              const existing = current.find(item => item.id === product.id);
+              return existing
+                ? current.map(item => item.id === product.id ? {...item, quantity: item.quantity + quantity} : item)
+                : [...current, {...product, quantity}];
+            });
+            setCartError('');
+            lastAddedProductRef.current = `Added ${quantity} ${product.name} to your cart.`;
+            Vibration.vibrate([0, 100, 70, 100]);
+            setScreen('CART');
+          } else if (/\b(more|next|continue)\s+(products?|items?|groceries)\b/.test(command)) {
+            const nextPage =
+              (catalogPageRef.current + 1) * PRODUCTS_PER_PAGE >= productsRef.current.length
+                ? 0
+                : catalogPageRef.current + 1;
+            catalogPageRef.current = nextPage;
+            setCatalogPage(nextPage);
+            speakCatalogThenListen('home', nextPage);
+          } else if (/\b(repeat|read|list|products)\b/.test(command)) {
+            speakCatalogThenListen('home');
+          } else if (/\b(shop|shopping|groceries|grocery|browse)\b/.test(command)) {
             setScreen('GROCERY_LIST');
           } else if (/\b(cart|basket)\b/.test(command)) {
             setScreen('CART');
@@ -543,6 +723,7 @@ function VoiceFlowController() {
             Promise.all([
               auth().currentUser ? auth().signOut() : Promise.resolve(),
               AsyncStorage.removeItem(COMPLETED_PROFILE_KEY),
+              AsyncStorage.removeItem(LOGIN_SESSION_KEY),
             ]).then(() => {
               setPhone('');
               setName('');
@@ -554,6 +735,10 @@ function VoiceFlowController() {
             });
           } else {
             Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            speakThenListen(
+              `I heard ${spoken}. That command was not recognized. Please say add sugar, more products, or open cart.`,
+              'home',
+            );
           }
           return;
         }
@@ -567,16 +752,27 @@ function VoiceFlowController() {
             setScreen('HOME_MOCK');
             return;
           }
+          if (/\b(more|next|continue)\s+(products?|items?|groceries)\b/.test(command)) {
+            const nextPage =
+              (catalogPageRef.current + 1) * PRODUCTS_PER_PAGE >= productsRef.current.length
+                ? 0
+                : catalogPageRef.current + 1;
+            catalogPageRef.current = nextPage;
+            setCatalogPage(nextPage);
+            speakCatalogThenListen('catalog', nextPage);
+            return;
+          }
           if (/\b(repeat|read|list|products)\b/.test(command) && !/\badd\b/.test(command)) {
-            speakThenListen(
-              `${GROCERY_LIST_SPEECH}. Say add, quantity, and product.`,
-              'catalog',
-            );
+            speakCatalogThenListen('catalog');
             return;
           }
 
-          const product = findProduct(command);
+          const product = findProduct(command, productsRef.current);
           if (/\b(add|buy|need|want)\b/.test(command) && product) {
+            if (!product.available || product.isExpired) {
+              speakThenListen(`${product.name} is currently unavailable. Say another product.`, 'catalog');
+              return;
+            }
             const quantity = quantityFromSpeech(command);
             setCart(current => {
               const existing = current.find(item => item.id === product.id);
@@ -590,14 +786,16 @@ function VoiceFlowController() {
               return [...current, {...product, quantity}];
             });
             setCartError('');
+            lastAddedProductRef.current = `Added ${quantity} ${product.name} to your cart.`;
             Vibration.vibrate([0, 100, 70, 100]);
-            speakThenListen(
-              `Added ${quantity} ${product.name} to your cart. Say another product, or say open cart.`,
-              'catalog',
-            );
+            setScreen('CART');
           } else {
             setCartError('Product command not recognized.');
             Vibration.vibrate([0, 90, 70, 90, 70, 90]);
+            speakThenListen(
+              `I heard ${spoken}. I could not match that product. Please say add sugar, more products, or open cart.`,
+              'catalog',
+            );
           }
           return;
         }
@@ -677,9 +875,9 @@ function VoiceFlowController() {
             return;
           }
 
-          if (authIntent.current === 'signUp') {
-            if (otp === '123456') {
-              completeAuthentication();
+          if (DEMO_OTP_ENABLED) {
+            if (otp === DEMO_OTP) {
+              completeDemoOtp();
             } else {
               setOtpError('Incorrect demo OTP. Tap anywhere to try again.');
               Vibration.vibrate([0, 90, 70, 90, 70, 90]);
@@ -770,7 +968,7 @@ function VoiceFlowController() {
           if (/\b(yes|yeah|correct|confirm|okay|ok)\b/.test(answer)) {
             Vibration.vibrate([0, 110, 90, 110]);
             setPhoneError('');
-            if (authIntent.current === 'signUp') {
+            if (DEMO_OTP_ENABLED || authIntent.current === 'signUp') {
               otpConfirmation.current = null;
               authFlowActive.current = true;
               setOtpError('');
@@ -837,7 +1035,7 @@ function VoiceFlowController() {
       resultSubscription.remove();
       errorSubscription.remove();
     };
-  }, [completeAuthentication, placeCodOrder, speakThenListen, startOtpVerification]);
+  }, [completeAuthentication, completeDemoOtp, placeCodOrder, speakCatalogThenListen, speakThenListen, startOtpVerification]);
 
   useEffect(() => {
     fadeAnim.setValue(0);
@@ -946,7 +1144,7 @@ function VoiceFlowController() {
         phone: normalizedPhone,
         updatedAt: database.ServerValue.TIMESTAMP,
       };
-      await database().ref(`users/${normalizedPhone}`).set(profile);
+      await blinkVoiceDatabase().ref(`users/${normalizedPhone}`).set(profile);
       await AsyncStorage.setItem(
         COMPLETED_PROFILE_KEY,
         JSON.stringify({...profile, updatedAt: Date.now()}),
@@ -1093,7 +1291,7 @@ function VoiceFlowController() {
 
           {screen === 'OTP_VERIFY' && (
             <OtpVerificationScreen
-              demo={authIntent.current === 'signUp'}
+              demo={DEMO_OTP_ENABLED}
               error={otpError}
               listening={isListening}
             />
@@ -1110,12 +1308,25 @@ function VoiceFlowController() {
           )}
 
           {screen === 'HOME_MOCK' && (
-            <HomeView name={name} />
+            <HomeView
+              cartCount={cart.reduce((sum, item) => sum + item.quantity, 0)}
+              name={name}
+              products={products.slice(
+                catalogPage * PRODUCTS_PER_PAGE,
+                catalogPage * PRODUCTS_PER_PAGE + PRODUCTS_PER_PAGE,
+              )}
+              highlightedProductId={highlightedProductId}
+            />
           )}
 
           {screen === 'GROCERY_LIST' && (
             <GroceryListScreen
               cartCount={cart.reduce((sum, item) => sum + item.quantity, 0)}
+              products={products.slice(
+                catalogPage * PRODUCTS_PER_PAGE,
+                catalogPage * PRODUCTS_PER_PAGE + PRODUCTS_PER_PAGE,
+              )}
+              highlightedProductId={highlightedProductId}
             />
           )}
 
